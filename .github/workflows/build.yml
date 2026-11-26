@@ -1,32 +1,221 @@
-name: Build VeloKey APK
+name: Build Forma3D Android - Blender Full Standard
 
-on:
-  push:
+'on':
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'addon/**'
+      - 'scripts/**'
+      - 'docs/**'
+      - 'tests/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+env:
+  BLENDER_ANDROID_REPOSITORY: Wanderson-Magalhaes/blender_for_android
+  BLENDER_ANDROID_REF: v5.3.1-android
+  ANDROID_NDK_VERSION: '28.2.13676358'
+  FORMA3D_APP_LABEL: 'Forma 3D'
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  build-full-standard:
+    runs-on: [self-hosted, linux, x64, blender-full]
+    timeout-minutes: 720
+
     steps:
-      - name: Baixar código
+      - name: Checkout Forma3D overlay
         uses: actions/checkout@v4
+
+      - name: Preparar diretório persistente e verificar hardware
+        shell: bash
+        env:
+          FORMA3D_BUILD_BASE: ${{ vars.FORMA3D_BUILD_BASE }}
+        run: |
+          set -euo pipefail
+          BUILD_BASE="${FORMA3D_BUILD_BASE:-$HOME/blender_build_android}"
+          mkdir -p "$BUILD_BASE"
+          BUILD_BASE="$(realpath "$BUILD_BASE")"
+          echo "BUILD_BASE=$BUILD_BASE" >> "$GITHUB_ENV"
+          echo "Runner: $(uname -a)"
+          echo "CPU: $(nproc) cores"
+          free -h
+          df -h "$BUILD_BASE"
+          available_gb="$(df -BG --output=avail "$BUILD_BASE" | tail -n 1 | tr -dc '0-9')"
+          if [[ -z "$available_gb" || "$available_gb" -lt 70 ]]; then
+            echo "ERRO: primeiro build Full requer cerca de 70 GB livres. Disponível: ${available_gb:-desconhecido} GB." >&2
+            exit 1
+          fi
+
+      - name: Instalar dependências do host
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            software-properties-common git git-lfs cmake ninja-build meson patchelf pkg-config \
+            build-essential zip unzip curl wget ca-certificates \
+            libx11-dev libxi-dev libxxf86vm-dev libxfixes-dev libxrender-dev \
+            libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libvulkan-dev libpulse-dev libasound2-dev libsndfile1-dev
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 g++-14
+          gcc-14 --version
+
+      - name: Configurar Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Garantir CMake moderno e Meson no PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip cmake==3.31.6 meson
+          CMAKE_BIN="$(python -c 'import cmake, pathlib; print(pathlib.Path(cmake.__file__).parent / "data" / "bin")')"
+          mkdir -p "$HOME/cmake/bin"
+          ln -sfn "$CMAKE_BIN/cmake" "$HOME/cmake/bin/cmake"
+          ln -sfn "$CMAKE_BIN/ctest" "$HOME/cmake/bin/ctest"
+          export PATH="$HOME/cmake/bin:$PATH"
+          cmake --version
+          meson --version
+          python --version
 
       - name: Configurar Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Configurar Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Configurar Android SDK e NDK
+        uses: android-actions/setup-android@v3
         with:
-          gradle-version: '8.7'
+          packages: >-
+            ndk;28.2.13676358
+            platform-tools
+            build-tools;35.0.1
+            platforms;android-35
 
-      - name: Compilar APK de Teste
-        run: gradle assembleDebug
+      - name: Alinhar SDK ao caminho esperado pela base Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_PATH" || ! -d "$SDK_PATH" ]]; then
+            echo "ANDROID_HOME/ANDROID_SDK_ROOT não aponta para um SDK existente." >&2
+            exit 1
+          fi
+          mkdir -p "$HOME"
+          if [[ "$SDK_PATH" != "$HOME/android-sdk" ]]; then
+            if [[ -e "$HOME/android-sdk" && ! -L "$HOME/android-sdk" ]]; then
+              mv "$HOME/android-sdk" "$HOME/android-sdk.previous"
+            fi
+            ln -sfn "$SDK_PATH" "$HOME/android-sdk"
+          fi
+          test -x "$HOME/android-sdk/ndk/$ANDROID_NDK_VERSION/ndk-build"
+          test -f "$HOME/android-sdk/platforms/android-35/android.jar"
+          echo "SDK pronto em $HOME/android-sdk"
 
-      - name: Disponibilizar APK para Download
+      - name: Validar toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc-14 --version
+          g++-14 --version
+          cmake --version
+          ninja --version
+          java -version
+          python --version
+          git lfs version
+
+      - name: Baixar código-fonte do Blender Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DIR="$RUNNER_TEMP/blender_for_android"
+          rm -rf "$SOURCE_DIR"
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --single-branch --branch "$BLENDER_ANDROID_REF" \
+            "https://github.com/${BLENDER_ANDROID_REPOSITORY}.git" "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" config lfs.url \
+            https://projects.blender.org/blender/blender.git/info/lfs
+          git -C "$SOURCE_DIR" lfs install --local
+          git -C "$SOURCE_DIR" config credential.helper \
+            '!f() { echo username=; echo password=; }; f'
+          git -C "$SOURCE_DIR" lfs pull
+          git -C "$SOURCE_DIR" -c submodule.lib/linux_x64.update=checkout \
+            submodule update --init lib/linux_x64
+          test -d "$SOURCE_DIR/lib/linux_x64"
+          echo "BLENDER_SOURCE_DIR=$SOURCE_DIR" >> "$GITHUB_ENV"
+          git -C "$SOURCE_DIR" rev-parse HEAD
+
+      - name: Aplicar nome Forma 3D
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/apply-branding.sh "$BLENDER_SOURCE_DIR"
+
+      - name: Integrar Forma3D Studio ao runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/install-forma3d-addon.sh "$BLENDER_SOURCE_DIR"
+          python tests/test_addon_structure.py
+          python -m py_compile "$BLENDER_SOURCE_DIR/scripts/addons_core/forma3d_studio/__init__.py"
+
+      - name: Compilar dependências Android Full
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BLENDER_SOURCE_DIR"
+          export BUILD_BASE ANDROID_NDK_VERSION
+          bash build_files/android/deps/build.sh all
+
+      - name: Compilar e empacotar Blender Full Standard
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BLENDER_SOURCE_DIR"
+          export BUILD_BASE ANDROID_NDK_VERSION
+          export ANDROID_ABI=arm64-v8a
+          export ANDROID_API=31
+          export ANDROID_TARGET_API=34
+          # --repackage é essencial: garante que o addon Python e os scripts
+          # atualizados entrem no blender_runtime.zip mesmo em builds incrementais.
+          python build_files/android/build.py full --build-base "$BUILD_BASE" --repackage
+
+      - name: Verificar conteúdo do APK e assinatura
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$BUILD_BASE/android_apk_stage_full/blender-full.apk"
+          test -f "$APK"
+          python tests/verify_apk_payload.py "$APK"
+          "$HOME/android-sdk/build-tools/35.0.1/apksigner" verify --verbose "$APK"
+          "$HOME/android-sdk/build-tools/35.0.1/aapt2" dump badging "$APK" > "$RUNNER_TEMP/apk-badging.txt"
+          sed -n '1,8p' "$RUNNER_TEMP/apk-badging.txt"
+
+      - name: Preparar APK e checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          APK="$BUILD_BASE/android_apk_stage_full/blender-full.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/Forma3D-Android-5.3.1-Full-Standard.apk"
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum Forma3D-Android-5.3.1-Full-Standard.apk > SHA256SUMS.txt
+          ls -lh
+
+      - name: Publicar artefato APK
         uses: actions/upload-artifact@v4
         with:
-          name: VeloKey-Studio-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: forma3d-android-full-standard
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+          
